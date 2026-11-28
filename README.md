@@ -10,6 +10,7 @@ Source code for the X++ tutorials on [The F&O Show](https://www.youtube.com/@D36
 | [X++ Maps Explained: Every Method & Gotcha](https://youtu.be/rlEL7aHoEk0) | [maps/](maps) |
 | [X++ Lists Explained: Every Method & Gotcha](https://youtu.be/a76Z_fUjB_s) | [lists/](lists) |
 | [X++ Sets Explained: Every Method & Gotcha](https://youtu.be/6k9RlI9cP6A) | [sets/](sets) |
+| [Azure DevOps Pipelines for D365 F&O: Shared YAML Template, Model Version & Release Notes](https://youtu.be/1S0qrX7QzyQ) | [pipelines/](pipelines) |
 
 ## Using the code
 

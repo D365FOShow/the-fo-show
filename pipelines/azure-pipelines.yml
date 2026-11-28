@@ -1,0 +1,24 @@
+# The F&O Show - calls the shared build template in the Pipeline factory project
+name: $(Date:yy.MM.dd)$(Rev:.r)
+
+trigger: none
+
+pool:
+  vmImage: 'windows-2022'
+
+resources:
+  repositories:
+  - repository: templates
+    type: git
+    name: 'Pipeline factory/Pipeline factory'   # project/repo
+    ref: refs/heads/main
+
+steps:
+- template: build.yml@templates
+  parameters:
+    packageName: 'TheFOShow'
+    metadataPath: '$(Build.SourcesDirectory)'
+    solution: 'Build/TheFOShow.sln'
+    nugetConfigsPath: '$(Build.SourcesDirectory)\Build'
+    spFolderPath: 'Pipeline packages/TheFOShow'
+    spMetadata: 'PU version=PU70;D365FO Version=10.0.46'

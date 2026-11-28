@@ -1,0 +1,168 @@
+# =====================================================================
+# Pipeline factory - shared X++ build template
+# Build -> deployable package -> release notes -> pipeline artifact -> SharePoint
+# Used by every ISV pipeline: template: build.yml@templates
+# =====================================================================
+parameters:
+- name: packageName          # e.g. TheFOShow (used in the zip name)
+  type: string
+- name: metadataPath         # folder that CONTAINS the package folder(s)
+  type: string
+- name: solution             # e.g. Build/TheFOShow.sln
+  type: string
+- name: nugetConfigsPath     # folder with nuget.config
+  type: string
+- name: spFolderPath         # e.g. Pipeline packages/TheFOShow
+  type: string
+- name: spMetadata           # e.g. PU version=PU70;D365FO Version=10.0.46
+  type: string
+- name: uploadScript
+  type: string
+  default: 'Build/Upload-ToSharePoint.ps1'
+- name: platPackage
+  type: string
+  default: 'Microsoft.Dynamics.AX.Platform.DevALM.BuildXpp'
+- name: toolsPackage
+  type: string
+  default: 'Microsoft.Dynamics.AX.Platform.CompilerPackage'
+- name: spSiteHost
+  type: string
+  default: 'yourtenant.sharepoint.com'
+- name: spSitePath
+  type: string
+  default: '/sites/YourSite'
+- name: spLibraryName
+  type: string
+  default: 'D365FO Packages'
+
+steps:
+# 1. Restore the X++ compiler tools and Platform reference packages
+- task: NuGetCommand@2
+  displayName: 'NuGet install compiler tools'
+  inputs:
+    command: custom
+    arguments: >-
+      install ${{ parameters.toolsPackage }} -Noninteractive
+      -ConfigFile "${{ parameters.nugetConfigsPath }}\nuget.config"
+      -Verbosity Detailed -ExcludeVersion
+      -OutputDirectory "$(Pipeline.Workspace)\NuGets"
+
+- task: NuGetCommand@2
+  displayName: 'NuGet install Platform build reference'
+  inputs:
+    command: custom
+    arguments: >-
+      install ${{ parameters.platPackage }} -Noninteractive
+      -ConfigFile "${{ parameters.nugetConfigsPath }}\nuget.config"
+      -Verbosity Detailed -ExcludeVersion
+      -OutputDirectory "$(Pipeline.Workspace)\NuGets"
+
+# 2. Stamp the build number as the model version
+- task: XppUpdateModelVersion@0
+  displayName: 'Update model version'
+  inputs:
+    XppSourcePath: '${{ parameters.metadataPath }}'
+    VersionNumber: '$(Build.BuildNumber)'
+
+# 3. Compile the X++ package
+- task: VSBuild@1
+  displayName: 'Build X++ (${{ parameters.solution }})'
+  inputs:
+    solution: '${{ parameters.solution }}'
+    vsVersion: '17.0'
+    msbuildArchitecture: 'x64'
+    platform: 'Any CPU'
+    configuration: 'Debug'
+    msbuildArgs: >-
+      /p:BuildTasksDirectory="$(Pipeline.Workspace)\NuGets\${{ parameters.toolsPackage }}\DevAlm"
+      /p:MetadataDirectory="${{ parameters.metadataPath }}"
+      /p:FrameworkDirectory="$(Pipeline.Workspace)\NuGets\${{ parameters.toolsPackage }}"
+      /p:ReferenceFolder="$(Pipeline.Workspace)\NuGets\${{ parameters.platPackage }}\ref\net40;${{ parameters.metadataPath }};$(Build.BinariesDirectory)"
+      /p:ReferencePath="$(Pipeline.Workspace)\NuGets\${{ parameters.toolsPackage }}"
+      /p:OutputDirectory="$(Build.BinariesDirectory)"
+      /p:CompilerMetadata="$(Build.BinariesDirectory)"
+
+# 4. Keep the compiler logs (even when the build fails)
+- task: CopyFiles@2
+  displayName: 'Copy X++ compile logs'
+  condition: succeededOrFailed()
+  inputs:
+    SourceFolder: '$(Agent.BuildDirectory)'
+    Contents: |
+      **\Dynamics.AX.*.xppc.*
+      **\Dynamics.AX.*.labelc.*
+      **\Dynamics.AX.*.reportsc.*
+    TargetFolder: '$(Build.ArtifactStagingDirectory)\Logs'
+
+# 5. Deployable package creation needs NuGet 3.3.0 or earlier
+- task: NuGetToolInstaller@0
+  displayName: 'Use NuGet 3.3.0'
+  inputs:
+    versionSpec: '3.3.0'
+
+# 6. Create the deployable package
+- task: XppCreatePackage@3
+  displayName: 'Create deployable package'
+  inputs:
+    XppToolsPath: '$(Pipeline.Workspace)\NuGets\${{ parameters.toolsPackage }}'
+    XppBinariesPath: '$(Build.BinariesDirectory)'
+    XppBinariesSearch: '*'
+    CreateRegularPackage: true
+    DeployablePackagePath: '$(Build.ArtifactStagingDirectory)\${{ parameters.packageName }}_$(Build.BuildNumber).zip'
+    CreateCloudPackage: false
+
+# 6b. Release notes: commits + linked work items since the last successful build
+#     Saved next to the zip, so they end up in the 'drop' artifact
+- task: PowerShell@2
+  displayName: 'Generate release notes'
+  inputs:
+    pwsh: true
+    targetType: inline
+    script: |
+      $base = "$(System.CollectionUri)$(System.TeamProjectId)/_apis"
+      $h = @{ Authorization = "Bearer $env:TOKEN" }
+      $changes = (Invoke-RestMethod "$base/build/builds/$(Build.BuildId)/changes?api-version=7.1" -Headers $h).value
+      $wiRefs  = (Invoke-RestMethod "$base/build/builds/$(Build.BuildId)/workitems?api-version=7.1" -Headers $h).value
+      $lines = @("# ${{ parameters.packageName }} $(Build.BuildNumber)", "",
+                 "Built: $(Get-Date -Format 'yyyy-MM-dd HH:mm')  |  Branch: $(Build.SourceBranchName)", "",
+                 "## Work items")
+      if ($wiRefs) {
+        $ids = ($wiRefs.id) -join ','
+        $wis = (Invoke-RestMethod "$base/wit/workitems?ids=$ids&fields=System.Title,System.WorkItemType&api-version=7.1" -Headers $h).value
+        foreach ($w in $wis) { $lines += "- #$($w.id) $($w.fields.'System.WorkItemType'): $($w.fields.'System.Title')" }
+      } else { $lines += "- None linked" }
+      $lines += "", "## Commits"
+      if ($changes) {
+        foreach ($c in $changes) { $lines += "- $($c.id.Substring(0,8)) $($c.message) ($($c.author.displayName))" }
+      } else { $lines += "- No new commits since the last build" }
+      $lines | Set-Content "$(Build.ArtifactStagingDirectory)\ReleaseNotes_$(Build.BuildNumber).md"
+  env:
+    TOKEN: $(System.AccessToken)
+
+# 7. Keep a copy in Azure DevOps
+- task: PublishPipelineArtifact@1
+  displayName: 'Publish artifact: drop'
+  condition: succeededOrFailed()
+  inputs:
+    targetPath: '$(Build.ArtifactStagingDirectory)'
+    artifact: 'drop'
+
+# 8. Upload the deployable package to SharePoint via Microsoft Graph
+#    SpTenantId / SpClientId / SpClientSecret come from the calling
+#    pipeline's variables (Edit > Variables)
+- task: PowerShell@2
+  displayName: 'Upload package to SharePoint'
+  inputs:
+    pwsh: true
+    filePath: '${{ parameters.uploadScript }}'
+    arguments: >-
+      -TenantId "$(SpTenantId)"
+      -ClientId "$(SpClientId)"
+      -SiteHost "${{ parameters.spSiteHost }}"
+      -SitePath "${{ parameters.spSitePath }}"
+      -LibraryName "${{ parameters.spLibraryName }}"
+      -FolderPath "${{ parameters.spFolderPath }}"
+      -FilePath "$(Build.ArtifactStagingDirectory)\${{ parameters.packageName }}_$(Build.BuildNumber).zip"
+  env:
+    SP_CLIENT_SECRET: $(SpClientSecret)
+    SP_METADATA: ${{ parameters.spMetadata }}
